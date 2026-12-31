@@ -32,7 +32,7 @@ import tempfile
 
 from mcp.server.fastmcp import FastMCP
 
-__version__ = "1.3.3"
+__version__ = "1.3.4"
 KINDS = ("machine", "process", "filament")
 
 
@@ -421,18 +421,17 @@ def _single_head(machine, head, n):
     return d
 
 
-def _mixed_nozzle_fix(pd, heads):
-    """The slicer measures bridge_line_width with the biggest nozzle and rejects it if it exceeds the
-    smallest one, so its own default (100%) can never pass with mixed nozzles. 0 = same width as the
-    internal solid infill, measured with the nozzle in use. Returns a note when it changes something."""
-    big, small = max(map(float, heads)), min(map(float, heads))
-    v = pd.get("bridge_line_width", "100%")
-    v = str(v[0] if isinstance(v, list) else v)
-    width = float(v.rstrip("%")) / 100 * big if v.endswith("%") else float(v)
-    if width <= small + 1e-9:
-        return None
-    pd["bridge_line_width"] = "0"
-    return f"Bridge line width ({v}) replaced by the internal solid infill width: Flash Studio's command line rejects it with mixed nozzles."
+def _same_nozzle(machine, head, n):
+    """The same machine with the data of one head copied to all of them. Flash Studio's command line
+    sizes the lines with the nozzle of head 1 when the nozzles differ. A slice here uses a single
+    head, so this gives the right geometry and still prints with the head that was asked for."""
+    keep = ("printer_extruder_id", "extruder_colour", "extruder_offset")
+    d = dict(machine)
+    for k, v in machine.items():
+        if k not in keep and isinstance(v, list) and len(v) == n \
+                and not any(re.fullmatch(r"-?[\d.]+x-?[\d.]+", str(x)) for x in v):
+            d[k] = [v[head - 1]] * n
+    return d
 
 
 def _flat_files(folder, m, p, fil, supports, head=0, n_heads=1, heads=(), use=1):
@@ -441,6 +440,8 @@ def _flat_files(folder, m, p, fil, supports, head=0, n_heads=1, heads=(), use=1)
     md, pd, fd = flatten("machine", m, allp), flatten("process", p, allp), flatten("filament", fil, allp)
     if head:
         md = _single_head(md, head, n_heads)
+    elif len(set(heads)) > 1:
+        md = _same_nozzle(md, use, len(heads))
     notes = []
     if len(heads) > 1 and not head:
         # system filaments declare themselves printable on the first two heads only (bit mask 3)
@@ -455,7 +456,6 @@ def _flat_files(folder, m, p, fil, supports, head=0, n_heads=1, heads=(), use=1)
         if moved:
             notes.append(f"This process sends parts of the print (such as supports) to head {', '.join(moved)}. "
                          f"With a single filament everything is printed with head {use}.")
-    note = _mixed_nozzle_fix(pd, heads) if len(set(heads)) > 1 and not head else None
     if supports in SUPPORT_TAG:
         pd["enable_support"] = "0" if supports == "off" else "1"
     for d in (pd, fd):  # the command line compares with the base model, not with the user printer
@@ -469,7 +469,7 @@ def _flat_files(folder, m, p, fil, supports, head=0, n_heads=1, heads=(), use=1)
         with open(f, "w", encoding="utf-8") as fh:
             json.dump(d, fh, ensure_ascii=False, indent=1)
         out.append(f)
-    return out, " ".join(notes + ([note] if note else [])) or None
+    return out, " ".join(notes) or None
 
 
 # ------------------------------------------------------------------ slicing
@@ -517,16 +517,20 @@ def _read_gcode(path):
 
 
 def _typical_width(path):
-    """Median extrusion width (mm) of the printing moves, or None if the G-code does not say."""
-    count, cur = {}, None
+    """Median line width (mm) of walls and infill, or None if the G-code does not say. Supports,
+    brim and the like are left out: they can hide walls computed for another nozzle."""
+    count, cur, part = {}, None, ""
     with open(path, encoding="utf-8", errors="ignore") as fh:
         for line in fh:
-            if line.startswith((";WIDTH:", "; LINE_WIDTH:")):
+            if line.startswith((";TYPE:", "; FEATURE:")):
+                part = line.split(":", 1)[1].strip().lower()
+            elif line.startswith((";WIDTH:", "; LINE_WIDTH:")):
                 try:
                     cur = round(float(line.split(":", 1)[1]), 2)
                 except ValueError:
                     pass
-            elif cur and line.startswith(("G1 ", "G2 ", "G3 ")) and " E" in line and (" X" in line or " Y" in line):
+            elif cur and line.startswith(("G1 ", "G2 ", "G3 ")) and " E" in line and (" X" in line or " Y" in line) \
+                    and part in ("outer wall", "inner wall", "sparse infill", "internal solid infill", "top surface", "bottom surface"):
                 count[cur] = count.get(cur, 0) + 1
     half, acc = sum(count.values()) / 2, 0
     for w in sorted(count):
@@ -628,16 +632,14 @@ def slice_files(files, printer=None, process=None, filament=None, save_to=None, 
             if n > 1:
                 every = ",".join(str(i + 1) for i in range(n))
                 tries = [("fixed", full, n, ids + ["--filament-map-mode", "Manual", "--filament-map", every]),
-                         ]
-                if len(set(heads)) == 1:  # with equal nozzles the default mapping is harmless
-                    tries.append(("plain", full, n, ids))
+                         ("plain", full, n, ids)]
                 if not save_to:
                     tries.append(("estimate", _flat_files(os.path.join(tmp, "one"), m, p, fil, supports, hd, n)[0], 1, []))
         errors, estimate = [], False
         adjusted = adjusted if flash() else None
         for label, pr, cnt, extra in tries:
             tmp_out, gcodes, err = attempt(label, pr, cnt, extra)
-            if gcodes and n > 1 and len(set(heads)) > 1:
+            if gcodes and n > 1:
                 w = [_typical_width(os.path.join(tmp_out, g)) for g in gcodes]
                 nz = float(heads[hd - 1])
                 bad = [x for x in w if x and not 0.7 * nz <= x <= 1.8 * nz]
