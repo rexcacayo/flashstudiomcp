@@ -4,7 +4,7 @@ An MCP server that slices with **your own Flash Studio, your own user presets, a
 
 It is the Flash Studio edition of [orcamcp](https://github.com/rexcacayo/orcamcp), with support for multi-head printers such as the Creator 5 Pro.
 
-> **Status: early version.** The preset handling and head selection are tested against real Flash Studio 1.7.25 presets, using a simulated slicer. Slicing with the real program is still being verified. Run `check_setup` first and please report any problem.
+> **Status: early version.** Every compatible printer, process and filament combination of a real Flash Studio 1.7.25 setup is tested against a simulated command line. Slicing with the real program is still being verified. Run `check_setup` first and please report any problem.
 
 This is an independent project. It is not affiliated with Flashforge.
 
@@ -12,6 +12,7 @@ This is an independent project. It is not affiliated with Flashforge.
 
 - **Uses your own presets**, including those that inherit from system presets.
 - **Knows the four heads.** On a printer with mixed nozzles (for example 0.25-0.4-0.6-0.8) it picks the head whose nozzle matches the filament preset, and refuses a preset tuned for a nozzle that is not installed.
+- **Merges inherited values.** Flash Studio's command line does not follow preset inheritance, so the server hands it complete presets, without your printer's network details.
 - **Is safe.** It works on a private copy of your presets. It never writes to the Flash Studio folder, never overwrites files and never sends anything to a printer.
 
 ## Tools
@@ -78,6 +79,7 @@ All variables are optional except the first one.
 - One filament per slice. Multicolor plates are not supported yet.
 - Only the Windows build is auto-detected.
 - Grams and hours are the slicer's own estimates.
+- If a four-head slice fails, the result is estimated as a single-head printer with the same nozzle, and the reply says so. No G-code is saved in that case.
 
 ## License
 

@@ -32,7 +32,7 @@ import tempfile
 
 from mcp.server.fastmcp import FastMCP
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 KINDS = ("machine", "process", "filament")
 
 
@@ -364,6 +364,85 @@ def _preset_file(wd, kind, name):
     raise ValueError(f"Preset file not found: {name}")
 
 
+# ------------------------------------------------------------------ flattened presets (Flash Studio)
+_OWN = ("name", "inherits", "from", "type", "instantiation", "description", "setting_id")
+
+
+def _bundles(kind):
+    """{preset name: {bundle folder: path}} for the system presets, by the name inside the file."""
+    key = (orca_data(), kind, "bundles")
+    if key not in _SYS:
+        idx = {}
+        root = os.path.join(key[0], "system")
+        for p in glob.glob(os.path.join(root, "*", kind, "**", "*.json"), recursive=True):
+            try:
+                n = _load(p).get("name")
+            except Exception:
+                continue
+            idx.setdefault(n, {})[os.path.relpath(p, root).split(os.sep)[0]] = p
+        _SYS[key] = idx
+    return _SYS[key]
+
+
+def flatten(kind, name, allp):
+    """A user preset with everything it inherits already merged in. Flash Studio's command line does
+    not follow 'inherits' and rejects presets without a 'type'."""
+    chain, d, bundle = [], allp[kind][name], None
+    while True:
+        chain.append(d)
+        parent = d.get("inherits")
+        if not parent or len(chain) > 12:
+            break
+        if bundle is None and parent in allp[kind] and allp[kind][parent] is not d:
+            d = allp[kind][parent]
+            continue
+        found = _bundles(kind).get(parent)
+        if not found:
+            raise RuntimeError(f"{kind} preset '{name}' inherits from '{parent}', which is not in the slicer's system presets.")
+        bundle = bundle if bundle in found else sorted(found)[0]  # same-named bases exist in several bundles
+        d = _load(found[bundle])
+    out = {}
+    for x in reversed(chain):
+        out.update({k: v for k, v in x.items() if k not in _OWN})
+    for k in [k for k in out if k.startswith(("print_host", "printhost_")) or k.endswith("serial_number")]:
+        del out[k]  # network details are not needed to slice
+    out.update({"type": kind, "name": name, "from": "User", "inherits": allp[kind][name].get("inherits", "")})
+    return out
+
+
+def _single_head(machine, head, n):
+    """The same machine reduced to one of its heads (for estimates only)."""
+    def pick(v):
+        per_head = isinstance(v, list) and len(v) == n and not any(re.fullmatch(r"-?[\d.]+x-?[\d.]+", str(x)) for x in v)
+        return [v[head - 1]] if per_head else v
+    d = {k: pick(v) for k, v in machine.items()}
+    if "printer_extruder_id" in d:
+        d["printer_extruder_id"] = ["1"]
+    return d
+
+
+def _flat_files(folder, m, p, fil, supports, head=0, n_heads=1):
+    """Write the merged presets of one slice into folder. head > 0: machine reduced to that head."""
+    allp = presets()
+    md, pd, fd = flatten("machine", m, allp), flatten("process", p, allp), flatten("filament", fil, allp)
+    if head:
+        md = _single_head(md, head, n_heads)
+    if supports in SUPPORT_TAG:
+        pd["enable_support"] = "0" if supports == "off" else "1"
+    for d in (pd, fd):  # the command line compares with the base model, not with the user printer
+        cp = d.get("compatible_printers") or []
+        cp = [cp] if isinstance(cp, str) else list(cp)
+        d["compatible_printers"] = cp + [x for x in (md["inherits"], m) if x and x not in cp]
+    out = []
+    os.makedirs(folder, exist_ok=True)
+    for k, d in (("machine", md), ("process", pd), ("filament", fd)):
+        f = os.path.join(folder, k + ".json")
+        with open(f, "w", encoding="utf-8") as fh:
+            json.dump(d, fh, ensure_ascii=False, indent=1)
+        out.append(f)
+    return out
+
+
 # ------------------------------------------------------------------ slicing
 def _read_gcode(path):
     d = {}
@@ -371,6 +450,8 @@ def _read_gcode(path):
         for line in fh:
             if not line.startswith(";"):
                 continue
+            if line.startswith("; filament used [g]") and "," in line:
+                d["filaments_used"] = [i + 1 for i, x in enumerate(line.split("=", 1)[1].split(",")) if float(x or 0) > 0]
             if "total filament used [g]" in line:
                 d["grams"] = sum(float(x) for x in re.findall(r"[\d.]+", line.split("=", 1)[1]))
             elif line.startswith("; estimated printing time (normal mode)") and "{" not in line:
@@ -450,17 +531,18 @@ def slice_files(files, printer=None, process=None, filament=None, save_to=None, 
             raise ValueError(f"File not found: {f}")
     m, p, fil = choose(printer, process, filament)
     hd, heads = pick_head(m, presets()["machine"][m], fil, head)
+    supports = (supports or "profile").lower()
+    n = len(heads)
     wd = sync()
-    pv = _process_variant(wd, p, (supports or "profile").lower())
     tmp = tempfile.mkdtemp(prefix="orcamcp_")
-    try:
+
+    def attempt(label, presets3, fil_count, extra):
+        out = os.path.join(tmp, label)
+        os.makedirs(out, exist_ok=True)
         cmd = orca_exe() + [
             "--datadir", wd, "--slice", "0", "--arrange", "1", "--orient", "1" if auto_orient else "0",
-            "--load-settings", _preset_file(wd, "machine", m) + ";" + _preset_file(wd, "process", pv),
-            "--load-filaments", ";".join([_preset_file(wd, "filament", fil)] * max(1, len(heads))),
-            "--outputdir", tmp]
-        if len(heads) > 1:  # which head prints each file (one id per input file)
-            cmd += ["--load-filament-ids", ",".join([str(hd)] * len(files))]
+            "--load-settings", presets3[0] + ";" + presets3[1],
+            "--load-filaments", ";".join([presets3[2]] * fil_count), "--outputdir", out] + extra
         if copies and int(copies) > 1:
             cmd += ["--clone-objects", ",".join([str(int(copies))] * len(files))]
         if rotate_x:
@@ -471,19 +553,45 @@ def slice_files(files, printer=None, process=None, filament=None, save_to=None, 
             cmd += ["--rotate", str(float(rotate_z))]
         if save_to:
             cmd += ["--export-3mf", "project.3mf"]
-        cmd += list(files)
-        r = _run(cmd, _timeout() * max(1, len(files)))
-        gcodes = sorted(x for x in os.listdir(tmp) if x.endswith(".gcode"))
+        r = _run(cmd + list(files), _timeout() * max(1, len(files)))
+        found = sorted(x for x in os.listdir(out) if x.endswith(".gcode"))
+        if found:
+            return out, found, ""
+        err = ""
+        rj = os.path.join(out, "result.json")
+        if os.path.exists(rj):
+            try:
+                err = _load(rj).get("error_string", "")
+            except Exception:
+                pass
+        con = " ".join((r.stdout + r.stderr).split())[-400:]
+        return out, [], " | ".join(x for x in (err, con) if x) or f"exit code {r.returncode}"
+
+    try:
+        ids = ["--load-filament-ids", ",".join([str(hd)] * len(files))] if n > 1 else []
+        if not flash():
+            pv = _process_variant(wd, p, supports)
+            tries = [("all", [_preset_file(wd, "machine", m), _preset_file(wd, "process", pv),
+                              _preset_file(wd, "filament", fil)], max(1, n), ids)]
+        else:
+            full = _flat_files(os.path.join(tmp, "presets"), m, p, fil, supports)
+            tries = [("fixed", full, max(1, n), ids)]
+            if n > 1:
+                every = ",".join(str(i + 1) for i in range(n))
+                tries = [("fixed", full, n, ids + ["--filament-map-mode", "Manual", "--filament-map", every]),
+                         ("plain", full, n, ids)]
+                if not save_to:
+                    tries.append(("estimate", _flat_files(os.path.join(tmp, "one"), m, p, fil, supports, hd, n), 1, []))
+        errors, estimate = [], False
+        for label, pr, cnt, extra in tries:
+            tmp_out, gcodes, err = attempt(label, pr, cnt, extra)
+            if gcodes:
+                estimate = label == "estimate"
+                break
+            errors.append(f"[{label}] {err}" if len(tries) > 1 else err)
         if not gcodes:
-            err = ""
-            rj = os.path.join(tmp, "result.json")
-            if os.path.exists(rj):
-                try:
-                    err = _load(rj).get("error_string", "")
-                except Exception:
-                    pass
-            raise RuntimeError(f"{APP} did not slice: " + (err or (r.stdout + r.stderr)[-600:]))
-        plates = [_read_gcode(os.path.join(tmp, g)) for g in gcodes]
+            raise RuntimeError(f"{APP} did not slice: " + " ".join(errors))
+        plates = [_read_gcode(os.path.join(tmp_out, g)) for g in gcodes]
         g = sum(x.get("grams", 0) for x in plates)
         h = sum(x.get("hours", 0) for x in plates)
         res = {"grams": round(g, 1), "hours": round(h, 2), "time": _hm(h),
@@ -494,6 +602,12 @@ def slice_files(files, printer=None, process=None, filament=None, save_to=None, 
         if len(heads) > 1:
             res["head"] = hd
             res["nozzle_mm"] = heads[hd - 1]
+            used = plates[0].get("filaments_used")
+            if used and not estimate and used != [hd]:
+                res["warning"] = f"The G-code uses filament/head {used}, not {hd}: check it before printing."
+            if estimate:
+                res["note"] = "Estimated as a single-head printer with that nozzle: the four-head slice failed."
+                res["four_head_error"] = " ".join(errors)
         if supports in SUPPORT_TAG:
             res["supports_forced"] = supports
         if rotate_x or rotate_y or rotate_z:
@@ -511,9 +625,9 @@ def slice_files(files, printer=None, process=None, filament=None, save_to=None, 
             for i, gc in enumerate(gcodes):
                 suf = "" if len(gcodes) == 1 else f"_plate{i + 1}"
                 d = _no_clobber(os.path.join(save_to, f"{base}{suf}.gcode"))
-                shutil.copy2(os.path.join(tmp, gc), d)
+                shutil.copy2(os.path.join(tmp_out, gc), d)
                 saved.append(d)
-            p3 = os.path.join(tmp, "project.3mf")
+            p3 = os.path.join(tmp_out, "project.3mf")
             if os.path.exists(p3):
                 d = _no_clobber(os.path.join(save_to, f"{base}.gcode.3mf"))
                 shutil.copy2(p3, d)
@@ -1028,15 +1142,17 @@ def check_setup(printer: str = "", process: str = "", filament: str = "") -> dic
         out["presets_folder"] = user_dir()
         out["presets"] = {k: len(allp[k]) for k in KINDS}
         v = [(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0), (0, 0, 10), (10, 0, 10), (10, 10, 10), (0, 10, 10)]
-        f = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4),
-             (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
+        # real normals: without bytes over 127 near the start, the slicer takes a binary STL for text
+        f = [((0, 2, 1), (0, 0, -1)), ((0, 3, 2), (0, 0, -1)), ((4, 5, 6), (0, 0, 1)), ((4, 6, 7), (0, 0, 1)),
+             ((0, 1, 5), (0, -1, 0)), ((0, 5, 4), (0, -1, 0)), ((1, 2, 6), (1, 0, 0)), ((1, 6, 5), (1, 0, 0)),
+             ((2, 3, 7), (0, 1, 0)), ((2, 7, 6), (0, 1, 0)), ((3, 0, 4), (-1, 0, 0)), ((3, 4, 7), (-1, 0, 0))]
         tmp = tempfile.mkdtemp(prefix="slicermcp_")
         try:
             p = os.path.join(tmp, "cube.stl")
             with open(p, "wb") as fh:
                 fh.write(b"\0" * 80 + struct.pack("<I", len(f)))
-                for t in f:
-                    fh.write(struct.pack("<12fH", 0, 0, 0, *[c for i in t for c in v[i]], 0))
+                for t, nrm in f:
+                    fh.write(struct.pack("<12fH", *nrm, *[c for i in t for c in v[i]], 0))
             out["test_slice"] = slice_files([p], printer or None, process or None, filament or None)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
