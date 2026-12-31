@@ -4,7 +4,7 @@ An MCP server that slices with **your own Flash Studio, your own user presets, a
 
 It is the Flash Studio edition of [orcamcp](https://github.com/rexcacayo/orcamcp), with support for multi-head printers such as the Creator 5 Pro.
 
-> **Status: early version.** Every compatible printer, process and filament combination of a real Flash Studio 1.7.25 setup is tested against a simulated command line. Slicing with the real program is still being verified. Run `check_setup` first and please report any problem.
+> **Status.** Verified with real slices on Flash Studio 1.7.25: Adventurer 5M Pro and Creator 5 Pro with four equal nozzles. Mixed nozzles use the workaround described in *Limits* and are still being verified.
 
 This is an independent project. It is not affiliated with Flashforge.
 
@@ -79,6 +79,7 @@ All variables are optional except the first one.
 - One filament per slice. Multicolor plates are not supported yet.
 - Only the Windows build is auto-detected.
 - Grams and hours are the slicer's own estimates.
+- With mixed nozzles, Flash Studio's command line rejects its own default bridge line width: it measures it with the biggest nozzle and compares it with the smallest. For those slices only, the server uses the internal solid infill width for bridges and says so in `adjusted`. Your presets are not changed.
 - If a four-head slice fails, the result is estimated as a single-head printer with the same nozzle, and the reply says so. No G-code is saved in that case.
 
 ## License

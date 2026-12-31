@@ -32,7 +32,7 @@ import tempfile
 
 from mcp.server.fastmcp import FastMCP
 
-__version__ = "1.3.1"
+__version__ = "1.3.2"
 KINDS = ("machine", "process", "filament")
 
 
@@ -421,12 +421,27 @@ def _single_head(machine, head, n):
     return d
 
 
-def _flat_files(folder, m, p, fil, supports, head=0, n_heads=1):
+def _mixed_nozzle_fix(pd, heads):
+    """The slicer measures bridge_line_width with the biggest nozzle and rejects it if it exceeds the
+    smallest one, so its own default (100%) can never pass with mixed nozzles. 0 = same width as the
+    internal solid infill, measured with the nozzle in use. Returns a note when it changes something."""
+    big, small = max(map(float, heads)), min(map(float, heads))
+    v = pd.get("bridge_line_width", "100%")
+    v = str(v[0] if isinstance(v, list) else v)
+    width = float(v.rstrip("%")) / 100 * big if v.endswith("%") else float(v)
+    if width <= small + 1e-9:
+        return None
+    pd["bridge_line_width"] = "0"
+    return f"Bridge line width ({v}) replaced by the internal solid infill width: Flash Studio's command line rejects it with mixed nozzles."
+
+
+def _flat_files(folder, m, p, fil, supports, head=0, n_heads=1, heads=()):
     """Write the merged presets of one slice into folder. head > 0: machine reduced to that head."""
     allp = presets()
     md, pd, fd = flatten("machine", m, allp), flatten("process", p, allp), flatten("filament", fil, allp)
     if head:
         md = _single_head(md, head, n_heads)
+    note = _mixed_nozzle_fix(pd, heads) if len(set(heads)) > 1 and not head else None
     if supports in SUPPORT_TAG:
         pd["enable_support"] = "0" if supports == "off" else "1"
     for d in (pd, fd):  # the command line compares with the base model, not with the user printer
@@ -440,7 +455,7 @@ def _flat_files(folder, m, p, fil, supports, head=0, n_heads=1):
         with open(f, "w", encoding="utf-8") as fh:
             json.dump(d, fh, ensure_ascii=False, indent=1)
         out.append(f)
-    return out
+    return out, note
 
 
 # ------------------------------------------------------------------ slicing
@@ -574,15 +589,16 @@ def slice_files(files, printer=None, process=None, filament=None, save_to=None, 
             tries = [("all", [_preset_file(wd, "machine", m), _preset_file(wd, "process", pv),
                               _preset_file(wd, "filament", fil)], max(1, n), ids)]
         else:
-            full = _flat_files(os.path.join(tmp, "presets"), m, p, fil, supports)
+            full, adjusted = _flat_files(os.path.join(tmp, "presets"), m, p, fil, supports, heads=heads)
             tries = [("fixed", full, max(1, n), ids)]
             if n > 1:
                 every = ",".join(str(i + 1) for i in range(n))
                 tries = [("fixed", full, n, ids + ["--filament-map-mode", "Manual", "--filament-map", every]),
                          ("plain", full, n, ids)]
                 if not save_to:
-                    tries.append(("estimate", _flat_files(os.path.join(tmp, "one"), m, p, fil, supports, hd, n), 1, []))
+                    tries.append(("estimate", _flat_files(os.path.join(tmp, "one"), m, p, fil, supports, hd, n)[0], 1, []))
         errors, estimate = [], False
+        adjusted = adjusted if flash() else None
         for label, pr, cnt, extra in tries:
             tmp_out, gcodes, err = attempt(label, pr, cnt, extra)
             if gcodes:
@@ -605,6 +621,8 @@ def slice_files(files, printer=None, process=None, filament=None, save_to=None, 
             used = plates[0].get("filaments_used")
             if used and not estimate and used != [hd]:
                 res["warning"] = f"The G-code uses filament/head {used}, not {hd}: check it before printing."
+            if adjusted and not estimate:
+                res["adjusted"] = adjusted
             if estimate:
                 res["note"] = "Estimated as a single-head printer with that nozzle: the four-head slice failed."
                 res["four_head_error"] = " ".join(errors)
