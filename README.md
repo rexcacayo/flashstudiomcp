@@ -1,0 +1,84 @@
+# Flash Studio MCP
+
+An MCP server that slices with **your own Flash Studio, your own user presets, and any of your Flashforge printers**. It returns grams, print time, orientation advice and the head to use.
+
+It is the Flash Studio edition of [orcamcp](https://github.com/rexcacayo/orcamcp), with support for multi-head printers such as the Creator 5 Pro.
+
+> **Status: early version.** The preset handling and head selection are tested against real Flash Studio 1.7.25 presets, using a simulated slicer. Slicing with the real program is still being verified. Run `check_setup` first and please report any problem.
+
+This is an independent project. It is not affiliated with Flashforge.
+
+## What it does
+
+- **Uses your own presets**, including those that inherit from system presets.
+- **Knows the four heads.** On a printer with mixed nozzles (for example 0.25-0.4-0.6-0.8) it picks the head whose nozzle matches the filament preset, and refuses a preset tuned for a nozzle that is not installed.
+- **Is safe.** It works on a private copy of your presets. It never writes to the Flash Studio folder, never overwrites files and never sends anything to a printer.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `check_setup` | Finds Flash Studio, reads your presets and slices a 10 mm test cube without saving it. |
+| `list_printers` | Your printers, with the nozzle of each head and how many presets fit each one. |
+| `set_printer` | Chooses the active printer and remembers it. |
+| `list_profiles` | Your printer, process and filament presets, optionally only those compatible with a printer. |
+| `slicing_guide` | The questions to ask, in order, for a guided slicing session. |
+| `analyze_model` | Overhangs, bed contact and height of an STL in 6 orientations. |
+| `model_info` | Size, volume and closed-mesh check, without slicing. |
+| `slice` | Slices one or more files with one filament. Options: `head`, `copies`, rotation, `supports`, `save_to`. |
+| `slice_advice` | Slices your choice and the alternatives worth trying, then advises. |
+| `slice_folder` | Slices every model in a folder and writes a CSV. |
+| `compare_printers` | Slices the same model on several printers and compares grams and time. |
+
+## Requirements
+
+- Windows with [Flash Studio Desktop](https://www.flashforge.com/pages/flash-studio-desktop).
+- At least one **user** printer preset saved in Flash Studio.
+
+## Install
+
+### Desktop app with `.mcpb` extensions
+
+1. Download `flashstudio-mcp-<version>.mcpb` from [Releases](https://github.com/rexcacayo/flashstudiomcp/releases).
+2. In the app, go to *Settings → Extensions → Advanced settings → Install extension* and choose the file.
+3. Leave the fields empty to auto-detect Flash Studio.
+4. Ask for `check_setup`.
+
+### Other MCP clients
+
+```json
+{
+  "mcpServers": {
+    "flashstudio": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/rexcacayo/flashstudiomcp", "flashstudio-mcp"],
+      "env": { "ORCA_MCP_SLICER": "flashstudio" }
+    }
+  }
+}
+```
+
+`ORCA_MCP_SLICER` is required here: without it the server looks for OrcaSlicer.
+
+## Configuration
+
+All variables are optional except the first one.
+
+| Variable | Meaning |
+|---|---|
+| `ORCA_MCP_SLICER` | `flashstudio` |
+| `ORCA_MCP_ORCA_EXE` | Path to `flash studio.exe` |
+| `ORCA_MCP_ORCA_DATA` | Data folder (default `%APPDATA%\Orca-Flashforge`) |
+| `ORCA_MCP_DEFAULT_PRINTER` | Default printer preset, or part of its name |
+| `ORCA_MCP_WORKDIR` | Private working folder |
+| `ORCA_MCP_TIMEOUT_MIN` | Maximum minutes per model (30) |
+
+## Limits
+
+- One filament per slice. Multicolor plates are not supported yet.
+- Only the Windows build is auto-detected.
+- Grams and hours are the slicer's own estimates.
+
+## License
+
+MIT
