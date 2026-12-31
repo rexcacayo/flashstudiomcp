@@ -80,6 +80,8 @@ All variables are optional except the first one.
 - Only the Windows build is auto-detected.
 - Grams and hours are the slicer's own estimates.
 - With mixed nozzles, Flash Studio's command line rejects its own default bridge line width: it measures it with the biggest nozzle and compares it with the smallest. For those slices only, the server uses the internal solid infill width for bridges and says so in `adjusted`. Your presets are not changed.
+- With one filament, supports and any part a process assigns to another head are printed with the chosen head, and `adjusted` says so.
+- With mixed nozzles, the server reads the line width in the G-code and discards the result if it was computed for another nozzle.
 - If a four-head slice fails, the result is estimated as a single-head printer with the same nozzle, and the reply says so. No G-code is saved in that case.
 
 ## License

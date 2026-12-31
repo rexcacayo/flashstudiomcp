@@ -32,7 +32,7 @@ import tempfile
 
 from mcp.server.fastmcp import FastMCP
 
-__version__ = "1.3.2"
+__version__ = "1.3.3"
 KINDS = ("machine", "process", "filament")
 
 
@@ -435,12 +435,26 @@ def _mixed_nozzle_fix(pd, heads):
     return f"Bridge line width ({v}) replaced by the internal solid infill width: Flash Studio's command line rejects it with mixed nozzles."
 
 
-def _flat_files(folder, m, p, fil, supports, head=0, n_heads=1, heads=()):
+def _flat_files(folder, m, p, fil, supports, head=0, n_heads=1, heads=(), use=1):
     """Write the merged presets of one slice into folder. head > 0: machine reduced to that head."""
     allp = presets()
     md, pd, fd = flatten("machine", m, allp), flatten("process", p, allp), flatten("filament", fil, allp)
     if head:
         md = _single_head(md, head, n_heads)
+    notes = []
+    if len(heads) > 1 and not head:
+        # system filaments declare themselves printable on the first two heads only (bit mask 3)
+        fd["filament_printable"] = [str((1 << len(heads)) - 1)]
+        moved = sorted({str(pd[k]) for k in list(pd) if re.search(r"_filament(_id)?$", k)
+                        and str(pd[k]).isdigit() and str(pd[k]) not in ("0", str(use))})
+        for k in list(pd):
+            if re.search(r"_filament(_id)?$", k) and str(pd[k]).isdigit():
+                pd[k] = "0"
+        # with 0 the supports would be sized with the nozzle of head 1
+        pd["support_filament"] = pd["support_interface_filament"] = str(use)
+        if moved:
+            notes.append(f"This process sends parts of the print (such as supports) to head {', '.join(moved)}. "
+                         f"With a single filament everything is printed with head {use}.")
     note = _mixed_nozzle_fix(pd, heads) if len(set(heads)) > 1 and not head else None
     if supports in SUPPORT_TAG:
         pd["enable_support"] = "0" if supports == "off" else "1"
@@ -455,7 +469,7 @@ def _flat_files(folder, m, p, fil, supports, head=0, n_heads=1, heads=()):
         with open(f, "w", encoding="utf-8") as fh:
             json.dump(d, fh, ensure_ascii=False, indent=1)
         out.append(f)
-    return out, note
+    return out, " ".join(notes + ([note] if note else [])) or None
 
 
 # ------------------------------------------------------------------ slicing
@@ -500,6 +514,26 @@ def _read_gcode(path):
                 if m:
                     d["layers"] = int(m.group(1))
     return d
+
+
+def _typical_width(path):
+    """Median extrusion width (mm) of the printing moves, or None if the G-code does not say."""
+    count, cur = {}, None
+    with open(path, encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if line.startswith((";WIDTH:", "; LINE_WIDTH:")):
+                try:
+                    cur = round(float(line.split(":", 1)[1]), 2)
+                except ValueError:
+                    pass
+            elif cur and line.startswith(("G1 ", "G2 ", "G3 ")) and " E" in line and (" X" in line or " Y" in line):
+                count[cur] = count.get(cur, 0) + 1
+    half, acc = sum(count.values()) / 2, 0
+    for w in sorted(count):
+        acc += count[w]
+        if acc >= half:
+            return w
+    return None
 
 
 def _no_clobber(path):
@@ -589,18 +623,26 @@ def slice_files(files, printer=None, process=None, filament=None, save_to=None, 
             tries = [("all", [_preset_file(wd, "machine", m), _preset_file(wd, "process", pv),
                               _preset_file(wd, "filament", fil)], max(1, n), ids)]
         else:
-            full, adjusted = _flat_files(os.path.join(tmp, "presets"), m, p, fil, supports, heads=heads)
+            full, adjusted = _flat_files(os.path.join(tmp, "presets"), m, p, fil, supports, heads=heads, use=hd)
             tries = [("fixed", full, max(1, n), ids)]
             if n > 1:
                 every = ",".join(str(i + 1) for i in range(n))
                 tries = [("fixed", full, n, ids + ["--filament-map-mode", "Manual", "--filament-map", every]),
-                         ("plain", full, n, ids)]
+                         ]
+                if len(set(heads)) == 1:  # with equal nozzles the default mapping is harmless
+                    tries.append(("plain", full, n, ids))
                 if not save_to:
                     tries.append(("estimate", _flat_files(os.path.join(tmp, "one"), m, p, fil, supports, hd, n)[0], 1, []))
         errors, estimate = [], False
         adjusted = adjusted if flash() else None
         for label, pr, cnt, extra in tries:
             tmp_out, gcodes, err = attempt(label, pr, cnt, extra)
+            if gcodes and n > 1 and len(set(heads)) > 1:
+                w = [_typical_width(os.path.join(tmp_out, g)) for g in gcodes]
+                nz = float(heads[hd - 1])
+                bad = [x for x in w if x and not 0.7 * nz <= x <= 1.8 * nz]
+                if bad:  # never hand over G-code computed for another nozzle
+                    gcodes, err = [], f"lines of {bad[0]:.2f} mm for a {nz:g} mm nozzle: computed for another head"
             if gcodes:
                 estimate = label == "estimate"
                 break
