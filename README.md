@@ -4,7 +4,7 @@ An MCP server that slices with **your own Flash Studio, your own user presets, a
 
 It is the Flash Studio edition of [orcamcp](https://github.com/rexcacayo/orcamcp), with support for multi-head printers such as the Creator 5 Pro.
 
-> **Status.** Verified with real slices on Flash Studio 1.7.25: Adventurer 5M Pro and Creator 5 Pro with four equal nozzles. Mixed nozzles use the workaround described in *Limits* and are still being verified.
+> **Status.** Verified with real slices on Flash Studio 1.7.25, checking the line widths and the tool in the G-code: Adventurer 5M Pro (0.4), Creator 5 Pro with four equal nozzles, and Creator 5 Pro with mixed nozzles (0.25, 0.4, 0.6 and 0.8). G-code from this server has not been printed yet: preview it in Flash Studio before the first print.
 
 This is an independent project. It is not affiliated with Flashforge.
 
