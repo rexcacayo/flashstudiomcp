@@ -2,7 +2,7 @@
   "manifest_version": "0.4",
   "name": "flashstudio-mcp",
   "display_name": "Flash Studio MCP",
-  "version": "1.3.4",
+  "version": "1.3.5",
   "description": "Lamina con tu Flash Studio y tus propios perfiles: gramos, tiempo, orientación, soportes y cabezal de la Creator 5 Pro.",
   "long_description": "Usa la línea de comandos de Flash Studio con tus perfiles de usuario. Trabaja sobre una copia privada: no escribe en la carpeta de Flash Studio, no sobrescribe archivos y no envía nada a la impresora.",
   "author": {

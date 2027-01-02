@@ -109,6 +109,27 @@ def _timeout():
         return 1800
 
 
+# Windows: a crash of the hidden slicer process must not pop up the "has stopped working" dialog.
+# Child processes inherit the error mode of this process.
+if os.name == "nt":
+    try:
+        import ctypes
+        # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX
+        ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002 | 0x8000)
+    except Exception:
+        pass
+
+_CRASH_CODES = {3221225477: "0xC0000005 (access violation)", -1073741819: "0xC0000005 (access violation)",
+                3221226505: "0xC0000409 (stack buffer overrun)", -1073740791: "0xC0000409 (stack buffer overrun)",
+                3221225725: "0xC00000FD (stack overflow)", -1073741571: "0xC00000FD (stack overflow)"}
+
+
+def crash_note(r):
+    """Message when the slicer closed because of an internal crash (not a model error)."""
+    c = _CRASH_CODES.get(getattr(r, "returncode", None))
+    return f"{APP} crashed internally ({c})" if c else ""
+
+
 def _run(cmd, timeout):
     flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
     r = subprocess.run(cmd, capture_output=True, text=True, errors="ignore",
@@ -618,7 +639,7 @@ def slice_files(files, printer=None, process=None, filament=None, save_to=None, 
             except Exception:
                 pass
         con = " ".join((r.stdout + r.stderr).split())[-400:]
-        return out, [], " | ".join(x for x in (err, con) if x) or f"exit code {r.returncode}"
+        return out, [], " | ".join(x for x in (crash_note(r), err, con) if x) or f"exit code {r.returncode}"
 
     try:
         ids = ["--load-filament-ids", ",".join([str(hd)] * len(files))] if n > 1 else []
@@ -715,12 +736,101 @@ def _stl_info(path):
             "volume_cm3": round(abs(vol) / 1000, 2)}
 
 
+def _3mf_info(path):
+    """Size, volume, facets and parts read from the 3MF itself, without launching the slicer
+    (Flash Studio --info crashes on multi-head projects)."""
+    import zipfile, numpy as np
+    import xml.etree.ElementTree as ET
+    NS = "{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}"
+    PNS = "{http://schemas.microsoft.com/3dmanufacturing/production/2015/06}"
+    z = zipfile.ZipFile(path)
+    names = {n.lstrip("/"): n for n in z.namelist()}
+    cache = {}
+
+    def mat(t):
+        m = np.eye(4)
+        if t:
+            v = [float(x) for x in t.split()]
+            m[:3, :3] = np.array(v[:9]).reshape(3, 3)   # 3MF: row-vector convention
+            m[3, :3] = v[9:12]
+        return m
+
+    def parse(fname):
+        if fname in cache:
+            return cache[fname]
+        objs = {}
+        with z.open(names[fname]) as fh:
+            cur, verts, tris, comps = None, [], [], []
+            for ev, el in ET.iterparse(fh, events=("start", "end")):
+                tag = el.tag.split("}")[-1]
+                if ev == "start" and tag == "object":
+                    cur, verts, tris, comps = el.get("id"), [], [], []
+                elif ev == "end" and tag == "vertex":
+                    verts.append((float(el.get("x")), float(el.get("y")), float(el.get("z")))); el.clear()
+                elif ev == "end" and tag == "triangle":
+                    tris.append((int(el.get("v1")), int(el.get("v2")), int(el.get("v3")))); el.clear()
+                elif ev == "end" and tag == "component":
+                    comps.append((el.get(PNS + "path") or el.get("path") or "", el.get("objectid"), el.get("transform")))
+                elif ev == "end" and tag == "object":
+                    v = np.array(verts, dtype=np.float64) if verts else np.zeros((0, 3))
+                    t = np.array(tris, dtype=np.int64) if tris else np.zeros((0, 3), dtype=np.int64)
+                    objs[cur] = (v, t, comps)
+                    el.clear()
+        cache[fname] = objs
+        return objs
+
+    def meshes(fname, oid, m, depth=0):
+        if depth > 8:
+            return
+        objs = parse(fname)
+        if oid not in objs:
+            return
+        v, t, comps = objs[oid]
+        if len(t):
+            vh = np.c_[v, np.ones(len(v))] @ m
+            yield vh[:, :3], t
+        for cpath, coid, ct in comps:
+            yield from meshes(cpath.lstrip("/") or fname, coid, mat(ct) @ m, depth + 1)
+
+    root = "3D/3dmodel.model"
+    if root not in names:
+        raise ValueError("3MF without 3D/3dmodel.model")
+    items = []
+    with z.open(names[root]) as fh:
+        for ev, el in ET.iterparse(fh, events=("end",)):
+            if el.tag.split("}")[-1] == "item":
+                items.append((el.get("objectid"), el.get("transform")))
+    lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
+    vol, facets, parts = 0.0, 0, 0
+    for oid, tr in items:
+        parts += 1
+        for v, t in meshes(root, oid, mat(tr)):
+            if not len(v):
+                continue
+            lo, hi = np.minimum(lo, v.min(0)), np.maximum(hi, v.max(0))
+            a, b, c = v[t[:, 0]], v[t[:, 1]], v[t[:, 2]]
+            vol += float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6)
+            facets += len(t)
+    if not facets:
+        raise ValueError("no meshes found in the 3MF")
+    return {"size_mm": [round(float(x), 1) for x in hi - lo], "volume_mm3": round(abs(vol), 1),
+            "volume_cm3": round(abs(vol) / 1000, 2), "facets": facets, "parts": parts,
+            "source": "read from the 3MF file (slicer not launched)"}
+
+
 def model_info(path):
     if not os.path.isfile(path):
         raise ValueError(f"File not found: {path}")
     if path.lower().endswith(".stl"):
         return _stl_info(path)
+    if path.lower().endswith(".3mf"):
+        try:
+            return _3mf_info(path)
+        except Exception:
+            pass  # unusual 3MF: fall back to the slicer
     r = _run(orca_exe() + ["--info", path], 300)
+    if crash_note(r):
+        raise RuntimeError(crash_note(r) + " while reading the model. Try an STL export of it.")
     d = dict(re.findall(r"^\s*([a-z_]+)\s*=\s*(.+?)\s*$", r.stdout, re.M))
     out = {}
     try:

@@ -25,7 +25,7 @@ This is an independent project. It is not affiliated with Flashforge.
 | `list_profiles` | Your printer, process and filament presets, optionally only those compatible with a printer. |
 | `slicing_guide` | The questions to ask, in order, for a guided slicing session. |
 | `analyze_model` | Overhangs, bed contact and height of an STL in 6 orientations. |
-| `model_info` | Size, volume and closed-mesh check, without slicing. |
+| `model_info` | Size, volume and closed-mesh check, without slicing. STL and 3MF are read directly (the slicer is not launched). |
 | `slice` | Slices one or more files with one filament. Options: `head`, `copies`, rotation, `supports`, `save_to`. |
 | `slice_advice` | Slices your choice and the alternatives worth trying, then advises. |
 | `slice_folder` | Slices every model in a folder and writes a CSV. |
